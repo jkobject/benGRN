@@ -28,17 +28,11 @@ except ImportError:  # pragma: no cover - certifi is an indirect dependency in m
     certifi = None
 from anndata import AnnData, concat
 from anndata.utils import make_index_unique
-
-# from arboreto.algo import grnboost2
-# issue here of using an older version of numpy calling np.object instead of np.object_
-# from pyscenic.utils import modules_from_adjacencies
-# from pyscenic.prune import prune2df, df2regulons
-# from pyscenic.aucell import aucell
-from ctxcore.rnkdb import FeatherRankingDatabase as RankingDatabase
 from grnndata import GRNAnnData, from_adata_and_longform, from_scope_loomfile, utils
+from scipy.integrate import trapezoid
 from scipy.sparse import csc_matrix, csr_matrix, issparse
 from sklearn.linear_model import LogisticRegression, RidgeClassifier
-from sklearn.metrics import PrecisionRecallDisplay, auc, precision_recall_curve
+from sklearn.metrics import PrecisionRecallDisplay, average_precision_score
 from sklearn.model_selection import train_test_split
 
 from .tools import GENIE3
@@ -209,7 +203,7 @@ class BenGRN:
                 print("total true edges: ", da.sum())
         else:
             # this is a debugger line
-            elems = other.var[other.grn.sum(1) != 0].index.tolist()
+            elems = other.var[other.grn.ne(0).any(axis=1)].index.tolist()
             da = other.get(self.grn.var.index.tolist()).get(elems).targets
             if da.shape[1] < 5:
                 print("da is very small: ", da.shape[1])
@@ -370,16 +364,15 @@ def train_classifier(
         (GRNAnnData, dict, RidgeClassifier): The Gene Regulatory Network data, the metrics of the classifier, and the classifier object.
     """
     if other is not None:
-        elems = other.var[other.grn.sum(1) != 0].index.tolist()
+        elems = other.var[other.grn.ne(0).any(axis=1)].index.tolist()
         sub = other.get(grn.var[use_col].tolist()).get(elems).targets
         if sub.shape[1] < 5:
             print("sub is very small: ", sub.shape[1])
-        genes = grn.var[use_col].tolist()
-        args = np.argsort(genes)
-        genes = np.array(genes)[args]
-        adj = grn.varp["GRN"][args, :, :][:, args, :][np.isin(genes, sub.index.values)][
-            :, np.isin(genes, sub.columns.values)
-        ]
+        # Follow the reference order on each axis, including non-alphabetical labels.
+        genes = pd.Index(grn.var[use_col])
+        rows = genes.get_indexer(sub.index)
+        cols = genes.get_indexer(sub.columns)
+        adj = grn.varp["GRN"][np.ix_(rows, cols)]
         print("pred shape", adj.shape)
         da = sub.values
     else:
@@ -464,8 +457,7 @@ def get_scenicplus(
 def download_sroy_gt(
     gt_file_path: str = os.path.join(FILEDIR, "..", "data", "GroundTruth.tar.gz"),
 ):
-    gt_file_url = "https://drive.google.com/file/d/1-lWQIlZw81f-s1dti7rmge5sObX3S-s4/view?usp=drive_link"
-    gdown.download(gt_file_url, gt_file_path, quiet=False, fuzzy=True)
+    gdown.download(id="1-lWQIlZw81f-s1dti7rmge5sObX3S-s4", output=gt_file_path)
 
     with tarfile.open(gt_file_path, "r:gz") as tar:
         tar.extractall(path=os.path.join(FILEDIR, ".."))
@@ -865,12 +857,14 @@ def get_GT_db(
         import decoupler as dc
 
         with _certifi_default_https_context():
-            net = dc.get_collectri(organism=organism, split_complexes=split_complexes)
+            collectri = dc.op.collectri if hasattr(dc, "op") else dc.get_collectri
+            net = collectri(organism=organism, split_complexes=split_complexes)
     elif name == "dorothea":
         import decoupler as dc
 
         with _certifi_default_https_context():
-            net = dc.get_dorothea(organism=organism)
+            dorothea = dc.op.dorothea if hasattr(dc, "op") else dc.get_dorothea
+            net = dorothea(organism=organism)
     elif name == "omnipath":
         if not os.path.exists(FILEDIR + "/../data/omnipath.parquet"):
             os.makedirs(
@@ -931,15 +925,20 @@ def compute_pr(
     if grn.shape != true.shape:
         raise ValueError("The shape of the GRN and the true matrix do not match.")
     metrics = {}
-    if isinstance(grn, (csr_matrix, csc_matrix)):
+    if issparse(grn):
         grn = grn.toarray()
-    if isinstance(true, (csr_matrix, csc_matrix)):
+    if issparse(true):
         true = true.toarray()
     true = true.astype(bool)
-    tot = (grn.shape[0] * grn.shape[1]) - grn.shape[0]
-    precision = (grn[true] != 0).sum() / (grn != 0).sum()
-    recall = (grn[true] != 0).sum() / true.sum()
-    rand_prec = true.sum() / tot
+    positives = int(true.sum())
+    # The benchmark assumes one excluded self-edge per regulator.
+    tot = grn.shape[0] * (grn.shape[1] - 1)
+    if not positives or not tot:
+        raise ValueError("Expected a reference with positive edges and at least two genes.")
+    hits = np.count_nonzero(grn[true])
+    precision = hits / max(np.count_nonzero(grn), 1)
+    recall = hits / positives
+    rand_prec = positives / tot
 
     if doplot:
         print(
@@ -960,18 +959,14 @@ def compute_pr(
     # Initialize lists to store precision and recall values
     precision_list = [precision]
     recall_list = [recall]
-    # Define the thresholds to vary
-    thresholds = np.append(
-        np.linspace(0, 1, 101)[:-2], np.log10(np.logspace(0.99, 1, 30))
-    )
-    thresholds = np.quantile(grn, thresholds)
-    # Calculate precision and recall for each threshold
     if do_auc:
-        for threshold in tqdm.tqdm(thresholds[1:]):
-            precision = (grn[true] > threshold).sum() / (grn > threshold).sum()
-            recall = (grn[true] > threshold).sum() / true.sum()
-            precision_list.append(precision)
-            recall_list.append(recall)
+        # Retain the original quantile grid for comparison with earlier runs.
+        quantiles = np.append(np.linspace(0, 1, 101)[:-2], np.linspace(0.99, 1, 30))
+        for threshold in np.quantile(grn, quantiles)[1:]:
+            predicted = grn > threshold
+            hits = np.count_nonzero(predicted[true])
+            precision_list.append(hits / max(np.count_nonzero(predicted), 1))
+            recall_list.append(hits / positives)
         # Calculate AUPRC by integrating the precision-recall curve
         if 1.0 not in recall_list:
             precision_list.insert(0, rand_prec)
@@ -980,49 +975,27 @@ def compute_pr(
             recall_list.insert(0, 1.0)
         precision_list = np.nan_to_num(np.array(precision_list))
         recall_list = np.nan_to_num(np.array(recall_list))
-        auprc = -np.trapz(precision_list, recall_list)
+        auprc = -trapezoid(precision_list, recall_list)
         metrics["auprc"] = auprc
 
-        # Compute Average Precision (AP) manually
-        sorted_indices = np.argsort(-grn.flatten())
-        sorted_true = true.flatten()[sorted_indices]
-
-        tp_cumsum = np.cumsum(sorted_true)
-        fp_cumsum = np.cumsum(~sorted_true)
-
-        precision_at_k = tp_cumsum / (tp_cumsum + fp_cumsum)
-        recall_at_k = tp_cumsum / true.sum()
-
-        ap = np.sum(precision_at_k[1:] * np.diff(recall_at_k))
+        ap = average_precision_score(true.ravel(), grn.ravel())
         metrics["ap"] = ap
         if doplot:
             print("Average Precision (AP): ", ap)
         if doplot:
             print("Area Under Precision-Recall Curve (AUPRC): ", auprc)
 
-    # compute EPR
-    # get the indices of the topK highest values in "grn"
-    if isinstance(grn, csr_matrix):
-        grn = grn.toarray()
-    if isinstance(grn, csc_matrix):
-        grn = grn.toarray()
-    indices = np.argpartition(grn.flatten(), -int(true.sum()))[-int(true.sum()) :]
-    # Compute the odds ratio
-    # this is a debugger line
-    true_positive = true[np.unravel_index(indices, true.shape)].sum()
-    if true_positive == 0:
-        print("No true positives found. Returning EPR as 0.")
-    false_positive = true.sum() - true_positive
-    # this is normal as we compute on the same number of pred_pos as true_pos
-    false_negative = true.sum() - true_positive
-    true_negative = tot - true_positive - false_positive - false_negative
-    # Avoid division by zero
-    # this is a debugger line
-    if true_negative == 0 or false_positive == 0:
-        epr = float("inf")
-    else:
-        epr = (true_positive / true.sum()) / ((true_positive + false_negative) / tot)
-        odds_ratio = (true_positive * true_negative) / (false_positive * false_negative)
+    # Early precision ratio compares precision at K reference edges to chance.
+    indices = np.argpartition(grn.ravel(), -positives)[-positives:]
+    true_positive = int(true.ravel()[indices].sum())
+    false_positive = positives - true_positive
+    true_negative = tot - true_positive - 2 * false_positive
+    epr = (true_positive / positives) / rand_prec
+    odds_ratio = (
+        true_positive * true_negative / false_positive**2
+        if false_positive
+        else float("inf")
+    )
 
     metrics.update({"epr": epr, "odd_ratio": odds_ratio})
     if doplot:

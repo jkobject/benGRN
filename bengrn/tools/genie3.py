@@ -293,18 +293,23 @@ def GENIE3_single(expr_data, output_idx, input_idx, tree_method, K, ntrees):
     output = expr_data[:, output_idx]
 
     # Normalize output data
-    output = output / std(output)
+    scale = std(output)
+    if scale == 0:
+        return zeros(ngenes)
+    output = output / scale
 
     # Remove target gene from candidate regulators
     input_idx = input_idx[:]
     if output_idx in input_idx:
         input_idx.remove(output_idx)
 
+    if not input_idx:
+        return zeros(ngenes)
     expr_data_input = expr_data[:, input_idx]
 
     # Parameter K of the tree-based method
     if (K == "all") or (isinstance(K, int) and K >= len(input_idx)):
-        max_features = "auto"
+        max_features = 1.0
     else:
         max_features = K
 

@@ -19,7 +19,7 @@ The package is supposed to work with
 [GRnnData](https://cantinilab.github.io/GRnnData/) and only uses biological
 ground truth datasets.
 
-It can run Genie3 & pyscenic on your data as a comparison
+It can run GENIE3 on your data as a comparison.
 
 It has 3 main different types of key ground truth data to compare your GRN to:
 
@@ -32,28 +32,45 @@ You can find the documentation [here](https://www.jkobject.com/benGRN/)
 ## Install it from PyPI
 
 ```bash
-pip install bengrn
+uv add bengrn
 ```
+
+Python 3.10–3.15 is supported. On Python 3.15, if h5py builds from
+source, install HDF5 headers and pkg-config first (Ubuntu
+`sudo apt install libhdf5-dev pkg-config`, macOS `brew install hdf5 pkgconf`).
+
+The bundled OmniPath reference, GENIE3 and classifier run offline.
+Use `uv add "bengrn[databases]"` for external database clients
+(decoupler, omnipath and bionty). Set `BENGRN_NETWORK_TESTS=1` to run the
+optional integration test that downloads large datasets.
+
+### Comparing results with earlier releases
+
+Version 1.4.0 uses scikit-learn average precision (AP), which includes
+the first ranked edge and groups tied scores. For hits at ranks 1 and 3
+out of two positives, AP is (1 + 2/3) / 2 = 5/6. The old implementation
+omitted rank 1 and gave 1/3. The separate trapezoidal AUPRC retains the
+historical quantile grid. Perfect top-K predictions now have a finite early
+precision ratio and infinite odds ratio. Empty references raise a ValueError.
+When fitting to a user-supplied reference, heads now follow the actual
+reference gene order, which can change results for unsorted labels.
 
 ### Install it locally and run the notebooks:
 
 ```bash
 git clone https://github.com/jkobject/benGRN.git
-pip install -e benGRN
+uv add --editable benGRN
 ```
 
 ## Usage
 
 ```py
-from bengrn import BenGRN
-from bengrn import some_test_function
+import numpy as np
+from bengrn import compute_pr
 
-# a GRN in grnndata formart
-grndata
-
-BenGRN(grndata).do_tests()
-#or
-some_test_function(grndata)
+truth = np.array([[0, 1, 0], [0, 0, 1], [0, 0, 0]])
+scores = np.array([[0, 0.9, 0.8], [0, 0, 0.7], [0, 0, 0]])
+print(compute_pr(scores, truth, doplot=False))
 ```
 
 see the notebooks in [docs](https://www.jkobject.com/benGRN/):

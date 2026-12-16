@@ -10,7 +10,6 @@ from scipy.sparse import csr_matrix
 from bengrn.base import (
     NAME,
     BenGRN,
-    compute_epr,
     compute_genie3,
     get_GT_db,
     get_perturb_gt,
@@ -19,6 +18,9 @@ from bengrn.base import (
 )
 
 
+@pytest.mark.skipif(
+    os.getenv("BENGRN_NETWORK_TESTS") != "1", reason="downloads external datasets"
+)
 def test_base():
     assert NAME == "bengrn"
     adata = sc.read_h5ad(os.path.join(os.path.dirname(__file__), "test.h5ad"))
